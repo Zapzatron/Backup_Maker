@@ -1,3 +1,6 @@
 .idea
+.venv
 data/logs
 local
+secret_data/*
+!secret_data/config.py
