@@ -28,6 +28,7 @@ from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime
 import config
+from archive_maker import Archiver, RarArchiver
 
 
 def ask_bool(prompt, *, default):
@@ -628,10 +629,10 @@ def get_rar_executable(settings: config.Settings) -> str:
     if shutil.which(rar_exe):
         return rar_exe
 
-    raise RuntimeError( "Не найден Rar.exe. Укажите путь к нему в config.RAR_EXE.")
+    raise RuntimeError("Не найден Rar.exe. Укажите путь к нему в config.RAR_EXE.")
 
 
-def prepare_rar_entries(restored_dir: Path, archive_dir: Path, paths: list[str]) -> list[str]:
+def prepare_archive_entries(restored_dir: Path, archive_dir: Path, paths: list[str]) -> list[str]:
     archive_dir.mkdir()
 
     moves: list[tuple[Path, Path]] = []
@@ -662,10 +663,7 @@ def prepare_rar_entries(restored_dir: Path, archive_dir: Path, paths: list[str])
             for j, other in enumerate(sources)
             if i != j
         ):
-            raise RuntimeError(
-                "Выбраны вложенные пути. Для экспорта выберите "
-                "родительскую папку или её подпапку, но не обе."
-            )
+            raise RuntimeError("Выбраны вложенные пути. Для экспорта выберите родительскую папку или её подпапку, но не обе.")
 
     for source, destination in moves:
         source.rename(destination)  # В отличие от shutil.move, не копирует.
@@ -707,7 +705,7 @@ def get_export_compression_level(settings: config.Settings, paths: list[str]) ->
 def export_one_archive(
         settings: config.Settings, *, snapshot: dict, paths: list[str], path_nums: list[int],
         compression_level: int, output_dir: Path, temp_base: Path | None,
-        rar_exe: str, password: str, log_path: Path, log_started_at: datetime
+        archiver: Archiver, password: str, log_path: Path
 ) -> None:
     date_str = datetime.fromisoformat(snapshot["time"]).strftime("%d-%m-%Y")
 
@@ -722,15 +720,15 @@ def export_one_archive(
         # 1,2,4,5,8          3,6,7
         label = "_".join(map(str, path_nums))
 
-    output_rar = output_dir / f"export___{label}___{date_str}_{snapshot['short_id']}.rar"
-    # print(output_rar)
+    output_archive = output_dir / f"export___{label}___{date_str}_{snapshot['short_id']}{archiver.extension}"
+    # print(output_archive)
     # sys.exit(0)
 
-    if output_rar.exists():
-        raise FileExistsError(f"Архив уже существует: '{output_rar}'")
+    if output_archive.exists():
+        raise FileExistsError(f"Архив уже существует: '{output_archive}'")
 
-    with tempfile.TemporaryDirectory(prefix=".rar_build_", dir=output_dir) as build:
-        draft = Path(build) / output_rar.name
+    with tempfile.TemporaryDirectory(prefix=".archive_build_", dir=output_dir) as build:
+        draft = Path(build) / output_archive.name
         with tempfile.TemporaryDirectory(prefix="restic_export_temp_", dir=temp_base) as work:
             restored_dir = Path(work) / "restore"
             archive_dir = Path(work) / "archive"
@@ -738,7 +736,7 @@ def export_one_archive(
 
             print(f"Восстанавливаю во временную папку: {restored_dir}")
             restore_to_temp(settings, snapshot["short_id"], paths, str(restored_dir))
-            entries = prepare_rar_entries(restored_dir, archive_dir, paths)
+            entries = prepare_archive_entries(restored_dir, archive_dir, paths)
 
             log_name = "__export_log.txt"
             log_copy = archive_dir / log_name
@@ -760,26 +758,24 @@ def export_one_archive(
             sys.stderr.flush()
             shutil.copyfile(log_path, log_copy)
 
-            cmd = [
-                rar_exe, "a", f"-m{compression_level}", "-idn", f"-hp{password}",
-                "-r", str(draft), *entries, rf".\{log_name}",
-            ]
+            entries.append(rf".\{log_name}")
 
-            rc, _ = stream_command(cmd=cmd, cwd=archive_dir, encoding="cp866", rar_progress=True)
-            if rc != 0:
-                raise RuntimeError(f"Создание RAR завершилось с кодом {rc}")
+            archiver.create_archive(
+                archive_path=draft, working_dir=archive_dir, entries=entries,
+                password=password, compression_level=compression_level
+            )
 
             packing_ended_at = datetime.now()
             print(f"Время окончания упаковки: {packing_ended_at.strftime(settings.PRINT_TIME_FORMAT)}")
-            print(f"Упаковка длилась: {packing_started_at - log_started_at}")
+            print(f"Упаковка длилась: {packing_ended_at - packing_started_at}")
 
-        draft.rename(output_rar)
+        draft.rename(output_archive)
 
-    size_gb = os.path.getsize(output_rar) / 1024 ** 3
-    print(f"RAR готов: '{output_rar}' ({size_gb:.2f} ГБ)")
+    size_gb = os.path.getsize(output_archive) / 1024 ** 3
+    print(f"Архив готов: '{output_archive}' ({size_gb:.2f} ГБ)")
 
 
-def export_backup(settings: config.Settings, log_path: Path, log_started_at: datetime, export_dir=None):
+def export_backup(settings: config.Settings, log_path: Path, export_dir=None):
     snapshot = choose_snapshot(settings, get_snapshots(settings))
     paths, path_nums = choose_paths(snapshot)
 
@@ -812,7 +808,10 @@ def export_backup(settings: config.Settings, log_path: Path, log_started_at: dat
     else:
         raise ValueError("EXPORT_TEMP_LOCATION должен быть 'backup' или 'system'")
 
-    rar_exe = get_rar_executable(settings)
+    rar_exe = RarArchiver.find_executable(settings.RAR_EXE)
+
+    archiver = RarArchiver(rar_exe=rar_exe, command_runner=stream_command)
+
     password = get_export_password(settings)
 
     for index, (group_paths, group_nums, compression_level) in enumerate(jobs, start=1):
@@ -822,7 +821,7 @@ def export_backup(settings: config.Settings, log_path: Path, log_started_at: dat
         export_one_archive(
             settings, snapshot=snapshot, paths=group_paths, path_nums=group_nums,
             compression_level=compression_level, output_dir=output_dir, temp_base=temp_base,
-            rar_exe=rar_exe, password=password, log_path=log_path, log_started_at=log_started_at
+            archiver=archiver, password=password, log_path=log_path
         )
 
 
@@ -967,7 +966,7 @@ def main():
 
                 print_available_snapshots(settings, snapshots, show_path_sizes=args.sizes)
             elif args.command == 'export':
-                export_backup(settings, log_path=log_path, log_started_at=log_started_at, export_dir=args.export_dir)
+                export_backup(settings, log_path=log_path, export_dir=args.export_dir)
             elif args.command == "changes":
                 show_snapshot_changes(settings, args.snapshot, args.base, args.details)
             elif args.command == "forget":
