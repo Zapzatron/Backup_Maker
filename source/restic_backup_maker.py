@@ -27,19 +27,23 @@ import tempfile
 from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime
-import config
-from archive_maker import Archiver, RarArchiver
+from source import config
+from source.archive_maker import Archiver, RarArchiver
 
 
-def ask_bool(prompt, *, default):
-    answer = input(prompt).strip().lower().rstrip(".")
+def ask_yes_no(prompt: str, *, default: bool) -> bool:
+    """Запросить у пользователя ответ да/нет. При пустом вводе выдаётся значение по умолчанию."""
+    while True:
+        answer = input(prompt).strip().lower().rstrip(".")
 
-    if not answer:
-        return default
-    if answer in ("да", "д", "yes", "y"):
-        return True
-    if answer in ("нет", "н", "no", "n"):
-        return False
+        if not answer:
+            return default
+        if answer in ("да", "д", "yes", "y"):
+            return True
+        if answer in ("нет", "н", "no", "n"):
+            return False
+
+        print("Введите «да» или «нет».")
 
 
 def load_command_state(settings: config.Settings) -> dict:
@@ -587,6 +591,196 @@ def restore_to_temp(settings: config.Settings, snapshot_id: str, paths: list[str
         )
 
 
+def get_snapshot_contents(settings: config.Settings, snapshot_id: str) -> list[dict]:
+    """Получить список файлов и папок снимка через restic ls --json."""
+    result = subprocess.run(
+        ["restic", "-r", settings.RESTIC_REPO, "ls", "--json", snapshot_id],
+        capture_output=True, encoding="utf-8", env=settings.ENV,
+    )
+
+    if result.returncode != 0:
+        error = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"Не удалось прочитать содержимое снимка {snapshot_id}:\n{error}")
+
+    contents = []
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Некорректный JSON в выводе restic ls: {line}") from exc
+
+        # У restic ls --json встречаются служебные записи, пропускаем их.
+        if item.get("message_type") == "node" or "path" in item:
+            if item.get("path") and item.get("type") in ("file", "dir", "symlink"):
+                contents.append(item)
+
+    return contents
+
+
+def display_snapshot_contents(contents: list[dict]) -> None:
+    """Показать нумерованный список путей снимка."""
+    print("\nСодержимое снимка:")
+    for index, item in enumerate(contents, start=1):
+        item_type = item.get("type", "unknown")
+        size = item.get("size")
+        size_text = f", {format_size_gb(int(size))}" if item_type == "file" and size is not None else ""
+        print(f"  [{index}] [{item_type}] {item['path']}{size_text}")
+
+
+def choose_restore_paths(contents: list[dict]) -> list[str]:
+    """Выбрать отдельные файлы/папки или весь снимок."""
+    if not contents:
+        raise ValueError("В выбранном снимке нет доступных файлов или папок")
+
+    display_snapshot_contents(contents)
+    raw = input("\nНомера путей через запятую, Enter = весь снимок: ").strip()
+
+    if not raw:
+        return []
+
+    try:
+        numbers = sorted({int(part.strip()) for part in raw.split(",")})
+    except ValueError as exc:
+        raise ValueError("Введите номера через запятую, например: 1,3,5") from exc
+
+    if any(number < 1 or number > len(contents) for number in numbers):
+        raise ValueError(f"Номера должны быть от 1 до {len(contents)}")
+
+    return [contents[number - 1]["path"] for number in numbers]
+
+
+def _find_restore_conflicts(staging_dir: Path, destination_dir: Path) -> list[Path]:
+    """Найти файлы назначения, которые будут затронуты восстановлением."""
+    conflicts = []
+
+    for source in staging_dir.rglob("*"):
+        if not source.is_file() and not source.is_symlink():
+            continue
+
+        relative = source.relative_to(staging_dir)
+        target = destination_dir / relative
+        if target.exists() or target.is_symlink():
+            conflicts.append(target)
+
+    return conflicts
+
+
+def _copy_restore_tree(staging_dir: Path, destination_dir: Path, *, overwrite: bool) -> None:
+    """
+    Перенести staging-содержимое в каталог назначения.
+
+    При overwrite=False существующие файлы оставляются без изменений.
+    """
+    destination_dir.mkdir(parents=True, exist_ok=True)
+
+    for source in staging_dir.rglob("*"):
+        relative = source.relative_to(staging_dir)
+        target = destination_dir / relative
+
+        if source.is_dir() and not source.is_symlink():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        if target.exists() or target.is_symlink():
+            if not overwrite:
+                continue
+            if target.is_dir() and not target.is_symlink():
+                raise RuntimeError(f"Нельзя заменить файл каталогом или каталог файлом: {target}")
+            target.unlink()
+
+        if source.is_symlink():
+            target.symlink_to(os.readlink(source))
+        else:
+            shutil.copy2(source, target)
+
+
+def restore_snapshot(settings: config.Settings, *, snapshot: dict, selected_paths: list[str], destination_dir: Path) -> None:
+    """
+    Восстановить весь снимок или выбранные пути в заданный каталог.
+
+    Сначала restic записывает восстановленные данные во временный каталог.
+    Данные из staging переносятся в назначение только после проверки конфликтов.
+    """
+    destination_dir = destination_dir.expanduser().resolve()
+
+    print(f"\nСнимок: {snapshot['short_id']}")
+    print(f"Каталог назначения: {destination_dir}")
+    if selected_paths:
+        print("Будут восстановлены:")
+        for path in selected_paths:
+            print(f"  - {path}")
+    else:
+        print("Будет восстановлен весь снимок.")
+
+    if not ask_yes_no("Начать восстановление? [да/нет] (Enter = да): ", default=True):
+        print("Восстановление отменено.")
+        return
+
+    destination_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="backup_maker_restore_") as temp:
+        staging_dir = Path(temp) / "restore"
+        staging_dir.mkdir()
+
+        print(f"Восстанавливаю во временную папку: {staging_dir}")
+        restore_to_temp(settings, snapshot["short_id"], selected_paths, str(staging_dir))
+
+        restored_files = [path for path in staging_dir.rglob("*") if path.is_file() or path.is_symlink()]
+        if not restored_files:
+            raise RuntimeError("Restic завершился без ошибки, но файлов для восстановления не найдено")
+
+        conflicts = _find_restore_conflicts(staging_dir, destination_dir)
+        overwrite = False
+
+        if conflicts:
+            print(f"\nНайдено существующих файлов: {len(conflicts)}")
+            for path in conflicts[:20]:
+                print(f"  - {path}")
+            if len(conflicts) > 20:
+                print(f"  ... и ещё {len(conflicts) - 20}")
+
+            overwrite = ask_yes_no(
+                "Перезаписать перечисленные существующие файлы? [да/нет] (Enter = нет): ",
+                default=False,
+            )
+
+        _copy_restore_tree(staging_dir, destination_dir, overwrite=overwrite)
+
+        if conflicts and not overwrite:
+            print(f"Восстановление завершено. Новые файлы перенесены; существующие файлы оставлены без изменений ({len(conflicts)}).")
+        else:
+            print(f"Восстановление завершено. Восстановлено файлов: {len(restored_files)}")
+
+
+def restore_backup(settings: config.Settings, destination: str | None = None) -> None:
+    snapshots = get_snapshots(settings)
+    snapshot = choose_snapshot(settings, snapshots)
+
+    contents = get_snapshot_contents(settings, snapshot["short_id"])
+    selected_paths = choose_restore_paths(contents)
+
+    if destination:
+        destination_dir = Path(destination)
+    else:
+        raw_destination = input("\nКаталог для восстановления: ").strip().strip('"')
+        if not raw_destination:
+            raise ValueError("Каталог назначения не может быть пустым")
+        destination_dir = Path(raw_destination)
+
+    selected_description = "весь снимок" if not selected_paths else ", ".join(selected_paths)
+    print("\nПредварительная информация:")
+    print(f"  Снимок: {snapshot['short_id']}")
+    print(f"  Данные: {selected_description}")
+    print(f"  Назначение: {destination_dir.expanduser().resolve()}")
+
+    restore_snapshot(settings, snapshot=snapshot, selected_paths=selected_paths, destination_dir=destination_dir)
+
+
 def remove_readonly(func, path, exc_info):
     """
     Обработчик ошибок shutil.rmtree для Windows.
@@ -779,7 +973,7 @@ def export_backup(settings: config.Settings, log_path: Path, export_dir=None):
     snapshot = choose_snapshot(settings, get_snapshots(settings))
     paths, path_nums = choose_paths(snapshot)
 
-    separate = len(paths) > 1 and ask_bool(
+    separate = len(paths) > 1 and ask_yes_no(
         "Сохранить каждый путь отдельным архивом? [да / нет] (Enter = да): ",
         default=True,
     )
@@ -914,6 +1108,10 @@ def main():
     snapshots_parser.add_argument("--snapshot", default=None, help="Показать только указанный снапшот")
     snapshots_parser.add_argument("--sizes", action="store_true", help="Показать размер каждого пути")
 
+    restore_parser = subparsers.add_parser("restore", help="Восстановить файлы или папки из снимка")
+    restore_parser.add_argument("type", choices=mode_choices, help="Тип запускаемого приложения")
+    restore_parser.add_argument("destination", nargs="?", default=None, help="Каталог назначения. Если не указан, будет запрошен интерактивно.")
+
     # Команда export - интерактивный выбор --> .rar с паролем с шифрованием имён
     export_parser = subparsers.add_parser('export', help='Экспортировать бэкап в RAR')
     export_parser.add_argument('type', choices=mode_choices, help='Тип запускаемого приложения')
@@ -949,7 +1147,7 @@ def main():
     settings = config.Settings(args.type)
     # print(settings)
 
-    def run_command(log_path: Path, log_started_at: datetime):
+    def run_command(log_path: Path):
         try:
             print(f"Полная команда: {' '.join(sys.argv)}")
 
@@ -965,6 +1163,8 @@ def main():
                         raise ValueError(f"Снапшот не найден: {args.snapshot}")
 
                 print_available_snapshots(settings, snapshots, show_path_sizes=args.sizes)
+            elif args.command == "restore":
+                restore_backup(settings, destination=args.destination)
             elif args.command == 'export':
                 export_backup(settings, log_path=log_path, export_dir=args.export_dir)
             elif args.command == "changes":
@@ -984,7 +1184,7 @@ def main():
             return 1
 
     with operation_log(settings, args.command) as (log_path, log_started_at):
-        return run_command(log_path, log_started_at)
+        return run_command(log_path)
 
 
 
